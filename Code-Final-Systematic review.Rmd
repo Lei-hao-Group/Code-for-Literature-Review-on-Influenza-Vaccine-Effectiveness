@@ -1,0 +1,2004 @@
+---
+title: "Global real-world influenza vaccine effectiveness before and after the COVID-19 pandemic: a systematic review and meta-analysis"
+author: "Shuyi Ji"
+date: "2025-12-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# Load the necessary packages
+library(tidyverse)
+library(sf)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(cowplot) 
+library(scales)
+library(readxl)
+library(ggplot2)
+library(meta)
+library(grid) 
+library(patchwork)
+library(metafor)
+library(broom)
+library(dplyr)
+library(lubridate)
+library(tidyr)
+library(stringr)
+library(scatterpie) 
+library(ggnewscale)  
+```
+
+```{r}
+# Load the data
+data_All <- read_excel("D:/data_All_Final.xlsx")
+```
+
+# =======================================================================
+# Part 1. Figure 2-Geographic distribution
+# =======================================================================
+```{r}
+data_clean <- data_All %>%
+  mutate(VE = VE * 100) %>%
+  filter(!is.na(WHO) & WHO != "")
+
+world_sf <- ne_countries(scale = "medium", returnclass = "sf") %>%
+  filter(continent != "Antarctica") %>% 
+  mutate(who_region = case_when(
+    continent == "Africa" & !(name %in% c("Egypt", "Libya", "Tunisia", "Algeria", 
+                                          "Morocco", "Sudan", "Somalia", "Djibouti")) ~ "African Region (AFRO)",
+    region_un == "Americas" | name == "Greenland" ~ "Region of the Americas (AMRO)",
+    name %in% c("Egypt", "Libya", "Tunisia", "Algeria", "Morocco", "Sudan", "Somalia", "Djibouti",
+                "Saudi Arabia", "Iran", "Iraq", "Jordan", "Syria", "Lebanon", "Yemen", "Oman", 
+                "United Arab Emirates", "Qatar", "Kuwait", "Bahrain", "Afghanistan", "Pakistan") ~ "Eastern Mediterranean Region (EMRO)",
+    region_un == "Europe" | name %in% c("Russia", "Turkey", "Israel", "Cyprus",
+                                        "Georgia", "Armenia", "Azerbaijan", "Kazakhstan", 
+                                        "Uzbekistan", "Turkmenistan", "Kyrgyzstan", "Tajikistan") ~ "European Region (EURO)",
+    name %in% c("India", "Bangladesh", "Myanmar", "Thailand", "Indonesia", "Nepal", 
+                "Sri Lanka", "Bhutan", "Maldives", "Timor-Leste", "North Korea") ~ "South-East Asia Region (SEARO)",
+    name %in% c("China", "Japan", "South Korea", "Australia", "New Zealand", "Philippines", 
+                "Vietnam", "Malaysia", "Singapore", "Cambodia", "Laos", "Mongolia", 
+                "Papua New Guinea", "Fiji", "Brunei", "Solomon Is.", "Vanuatu", 
+                "Samoa", "Kiribati", "Micronesia", "Tonga", "Palau", "Marshall Is.",
+                "Nauru", "Tuvalu", "Cook Is.") ~ "Western Pacific Region (WPRO)",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(who_region))
+
+world_sf <- st_transform(world_sf, crs = 4326)
+
+# Calculate the center point of the region
+region_points <- world_sf %>%
+  filter(who_region %in% unique(data_clean$WHO)) %>% 
+  group_by(who_region) %>%
+  summarise(geometry = st_union(geometry), .groups = 'drop') %>%
+  st_transform(crs = "+proj=robin") %>% 
+  mutate(point_on_surface = st_point_on_surface(geometry)) %>%
+  st_transform(crs = 4326) %>% 
+  mutate(point_on_surface = st_transform(point_on_surface, crs = 4326))
+
+# Plot and perform significance tests
+bar_colors <- c("Prepandemic" = "#d95f02", "Pandemic and postpandemic" = "#1b9e77")
+pd <- position_dodge(width = 0.8) 
+
+plot_grobs <- data_clean %>%
+  mutate(region_abbr = str_extract(WHO, "(?<=\\().+?(?=\\))")) %>%
+  mutate(region_abbr = ifelse(is.na(region_abbr), WHO, region_abbr)) %>%
+  group_by(WHO, region_abbr) %>%
+  nest() %>%
+  mutate(plot = map2(data, region_abbr, function(df_raw, abbr) {
+    
+    stats_all <- df_raw %>%
+      group_by(Epi) %>%
+      summarise(n_obs = sum(!is.na(VE)), median_ve = median(VE, na.rm = TRUE),
+                q1 = quantile(VE, 0.25, na.rm = TRUE), q3 = quantile(VE, 0.75, na.rm = TRUE), .groups = 'drop') %>%
+      mutate(Group_Label = "All")
+    
+    stats_pathogen <- df_raw %>%
+      filter(Pathogen %in% c("IAV", "IBV")) %>%
+      group_by(Epi, Pathogen) %>%
+      summarise(n_obs = sum(!is.na(VE)), median_ve = median(VE, na.rm = TRUE),
+                q1 = quantile(VE, 0.25, na.rm = TRUE), q3 = quantile(VE, 0.75, na.rm = TRUE), .groups = 'drop') %>%
+      rename(Group_Label = Pathogen)
+    
+    df_masked <- bind_rows(stats_all, stats_pathogen) %>%
+      mutate(Status = factor(if_else(Epi == 0, "Prepandemic", "Pandemic and postpandemic"), 
+                             levels = c("Prepandemic", "Pandemic and postpandemic")),
+             Group_Label = factor(Group_Label, levels = c("All", "IAV", "IBV"))) %>%
+      complete(Group_Label, Status, fill = list(n_obs = 0)) %>%
+      mutate(median_ve = if_else(n_obs <= 1, NA_real_, median_ve),
+             q1 = if_else(n_obs <= 1, NA_real_, q1),
+             q3 = if_else(n_obs <= 1, NA_real_, q3))
+
+    sig_data <- list()
+    for (grp in c("All", "IAV", "IBV")) {
+      sub_raw <- if(grp == "All") df_raw else df_raw %>% filter(Pathogen == grp)
+      n_pre <- sum(sub_raw$Epi == 0 & !is.na(sub_raw$VE))
+      n_post <- sum(sub_raw$Epi == 1 & !is.na(sub_raw$VE))
+      if (n_pre > 1 && n_post > 1) {
+        res <- tryCatch(wilcox.test(VE ~ Epi, data = sub_raw, exact = FALSE), error = function(e) NULL)
+        if (!is.null(res)) {
+          p_val <- res$p.value
+          sig_label <- case_when(p_val < 0.001 ~ "***", p_val < 0.01 ~ "**", p_val < 0.05 ~ "*", TRUE ~ "ns")
+          max_y <- max(df_masked$q3[df_masked$Group_Label == grp], na.rm = TRUE)
+          if(is.infinite(max_y) || is.na(max_y)) max_y <- 80
+          sig_data[[grp]] <- data.frame(Group_Label = grp, label = sig_label, y_position = max_y)
+        }
+      }
+    }
+    
+    df_sig <- bind_rows(sig_data)
+if (nrow(df_sig) > 0) {
+      df_sig <- df_sig %>% mutate(
+        Group_Label = factor(Group_Label, levels = c("All", "IAV", "IBV")),
+        x_start = as.numeric(Group_Label) - 0.2, 
+        x_end = as.numeric(Group_Label) + 0.2,
+        y_line = y_position + 10,
+        y_short_top = y_line + 1.3, 
+        y_short_bottom = y_line - 3, 
+        y_text = y_line + 2     
+      )
+    }
+
+p <- ggplot(df_masked, aes(x = Group_Label, y = median_ve, fill = Status)) +
+      geom_col(position = pd, width = 0.55, na.rm = TRUE) + 
+      geom_errorbar(aes(ymin = q1, ymax = q3), position = pd, width = 0.3, linewidth = 0.6, color = "black", na.rm = TRUE) +
+      {if(nrow(df_sig) > 0) list(
+        geom_segment(data = df_sig, aes(x = x_start, xend = x_end, y = y_line, yend = y_line), inherit.aes = FALSE, linewidth = 0.5),
+        geom_segment(data = df_sig, aes(x = x_start, xend = x_start, y = y_short_top, yend = y_short_bottom), inherit.aes = FALSE, linewidth = 0.5),
+        geom_segment(data = df_sig, aes(x = x_end, xend = x_end, y = y_short_top, yend = y_short_bottom), inherit.aes = FALSE, linewidth = 0.5),
+        geom_text(data = df_sig, aes(x = as.numeric(Group_Label), y = y_text, label = label), 
+                  inherit.aes = FALSE, size = 3.5, fontface = "bold", vjust = 0)
+      )} +
+      scale_y_continuous(
+        limits = c(-5, 100), 
+        breaks = c(0, 25, 50, 75, 100), 
+        labels = function(x) paste0(x, "%")
+      ) + 
+      scale_x_discrete(drop = FALSE) + 
+      scale_fill_manual(values = bar_colors, guide = "none") +
+      labs(title = abbr) + 
+      theme_classic() + 
+      theme(
+        plot.background = element_rect(fill = "transparent", color = NA),
+        panel.background = element_rect(fill = "transparent", color = NA),
+        axis.title = element_blank(),
+        axis.text.x = element_text(size = 9, color = "black", face = "bold"),
+        axis.text.y = element_text(size = 9, color = "black", face = "bold"),
+        plot.title = element_text(hjust = 0.5, size = 9, face = "bold", margin = margin(b = 0)),
+        axis.ticks.length = unit(0.08, "cm")
+      )
+    return(ggplotGrob(p))
+  })) %>%
+  rename(who_region = WHO)
+
+plot_width <- 60  
+plot_height <- 30  
+
+plots_to_embed <- region_points %>%
+  inner_join(plot_grobs, by = "who_region") %>%
+  mutate(
+    x_coord = st_coordinates(point_on_surface)[, 1],
+    y_coord = st_coordinates(point_on_surface)[, 2]
+  ) %>%
+  mutate( 
+    x_coord = case_when(
+      grepl("WPRO", who_region) ~ x_coord + 20,
+      grepl("EURO", who_region) ~ x_coord - 30, 
+      grepl("AMRO", who_region) ~ x_coord - 30,
+      grepl("EMRO", who_region) ~ x_coord + 3,
+      grepl("SEARO", who_region) ~ x_coord + 5,
+      TRUE ~ x_coord
+    ),
+    y_coord = case_when(
+      grepl("AFRO", who_region) ~ y_coord - 10,
+      grepl("SEARO", who_region) ~ y_coord - 5,
+      grepl("WPRO", who_region) ~ y_coord + 8,
+      grepl("AMRO", who_region) ~ y_coord + 15, 
+      TRUE ~ y_coord
+    )
+  )
+
+who_colors <- c(
+  "African Region (AFRO)" = "#FFF7BC", "Region of the Americas (AMRO)" = "#D4B9DA",
+  "Eastern Mediterranean Region (EMRO)" = "#CCEBC5", "European Region (EURO)" = "#A6CEE3",
+  "South-East Asia Region (SEARO)" = "#BCBDDC", "Western Pacific Region (WPRO)" = "#FBB4AE"
+)
+
+final_map <- ggplot(data = world_sf) +
+  geom_sf(aes(fill = who_region), color = "gray30", size = 0.1) +
+  scale_fill_manual(values = who_colors, name = "WHO Regions") +
+  coord_sf(crs = 4326, expand = FALSE, ylim = c(-60, 85), xlim = c(-180, 180)) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+for(i in 1:nrow(plots_to_embed)) {
+  final_map <- final_map +
+    annotation_custom(
+      grob = plots_to_embed$plot[[i]],
+      xmin = plots_to_embed$x_coord[i] - plot_width / 2,
+      xmax = plots_to_embed$x_coord[i] + plot_width / 2,
+      ymin = plots_to_embed$y_coord[i] - plot_height / 2,
+      ymax = plots_to_embed$y_coord[i] + plot_height / 2
+    )
+}
+
+legend_plot <- ggplot(data.frame(Status = factor(c("Prepandemic", "Pandemic and postpandemic"), 
+                                               levels = c("Prepandemic", "Pandemic and postpandemic"))), 
+                      aes(x = 1, y = 1, fill = Status)) + 
+  geom_tile() + scale_fill_manual(values = bar_colors, name = NULL) +
+  theme(legend.text = element_text(size = 12, face = "bold"), 
+        legend.background = element_rect(fill = alpha("white", 0.8)))
+before_after_legend_grob <- get_legend(legend_plot)
+
+final_map <- final_map +
+  annotation_custom(grob = before_after_legend_grob, xmin = -170, xmax = -100, ymin = 65, ymax = 85)
+
+print(final_map)
+ggsave("WHO_Regions_Pathogen_Sig.png", plot = final_map, width = 14, height = 7, dpi = 1200, bg = "white")
+```
+
+# =======================================================================
+# Part 2. Table 1-Meta analysis
+# =======================================================================
+```{r}
+# Data preprocessing
+cat(">>> The column names of the data:\n")
+if(exists("data_All")) print(names(data_All)) else stop("Please load the data_All data first")
+
+data_counts <- data_All %>%
+  mutate(
+    Epi = as.numeric(as.character(Epi)),
+    Age_num = as.character(Age_num),
+    VaccType = as.character(VaccType),
+    Pathogen = as.character(Pathogen),
+    Protect = as.character(Protect),
+    ID = as.character(ID),
+    Author = as.character(Author) 
+  ) %>%
+  mutate(
+    Study_Label = paste(ID, Author, sep = "-")
+  ) %>%
+  rename(
+    case_v = `Cases Vaccinated`,        
+    case_u = `Cases Unvaccinated`,      
+    ctrl_v = `Controls Vaccinated`,     
+    ctrl_u = `Controls Unvaccinated`    
+  ) %>%
+  mutate(
+    case_v = as.numeric(case_v),
+    case_u = as.numeric(case_u),
+    ctrl_v = as.numeric(ctrl_v),
+    ctrl_u = as.numeric(ctrl_u)
+  ) %>%
+  mutate(
+    n_case_total = case_v + case_u,     
+    n_ctrl_total = ctrl_v + ctrl_u      
+  ) %>%
+  filter(!is.na(n_case_total) & !is.na(n_ctrl_total) & n_case_total > 0 & n_ctrl_total > 0)
+
+cat(sprintf("\n>>> Data preparation complete! Number of valid rows analyzed: %d\n", nrow(data_counts)))
+
+
+run_count_meta <- function(data, epi_val, group_var, group_levels, task_id) {
+  
+  cat(sprintf("\n#######################################################\n"))
+  cat(sprintf("Task %d: Epi=%d | Stratification variable: %s\n", task_id, epi_val, group_var))
+  cat(sprintf("#######################################################\n"))
+  
+  sub_data <- data %>%
+    filter(Epi == epi_val) %>%
+    filter(.data[[group_var]] %in% group_levels)
+  
+  if(nrow(sub_data) == 0) {
+    cat("❌ No data,Skip\n")
+    return(NULL)
+  }
+  
+  tryCatch({
+    # Running Meta Analysis
+    m <- metabin(
+      event.e = case_v,      n.e = n_case_total,
+      event.c = ctrl_v,      n.c = n_ctrl_total,
+      studlab = Study_Label,  
+      data = sub_data,
+      subgroup = sub_data[[group_var]],
+      sm = "OR",             
+      method = "MH",         
+      random = TRUE,         
+      common = FALSE,        
+      print.subgroup.name = FALSE
+    )
+    
+    # Extract the results table
+    cat("\n>>> Results of Meta Analysis:\n")
+    res_df <- data.frame()
+    
+    process_result_row <- function(group_name, te, lower, upper, i2, p_q, p_val, n_r, n_s) {
+      or_val  <- exp(te)
+      or_low  <- exp(lower)
+      or_high <- exp(upper)
+      ve_val  <- (1 - or_val) * 100
+      ve_low  <- (1 - or_high) * 100
+      ve_high <- (1 - or_low) * 100
+      
+      data.frame(
+        Subgroup   = group_name,
+        N_Rows     = n_r,
+        N_Studies  = n_s,
+        Merged_OR  = sprintf("%.6f", or_val),
+        CI_95_OR   = paste0("[", sprintf("%.6f", or_low), "; ", sprintf("%.6f", or_high), "]"),
+        Pooled_VE  = sprintf("%.2f%%", ve_val),
+        CI_95_VE   = paste0("[", sprintf("%.2f%%", ve_low), "; ", sprintf("%.2f%%", ve_high), "]"),
+        I2         = sprintf("%.2f%%", i2 * 100),
+        P_Heterogeneity = sprintf("%.6f", p_q),
+        P_Effect   = sprintf("%.6f", p_val)
+      )
+    }
+    
+    if (!is.null(m$subgroup.levels)) {
+      for (i in seq_along(m$subgroup.levels)) {
+        g_name <- m$subgroup.levels[i]
+        g_raw <- sub_data %>% filter(.data[[group_var]] == g_name)
+        row_res <- process_result_row(
+          g_name, m$TE.random.w[i], m$lower.random.w[i], m$upper.random.w[i], 
+          m$I2.w[i], m$pval.Q.w[i], m$pval.random.w[i], 
+          nrow(g_raw), length(unique(g_raw$ID))
+        )
+        res_df <- rbind(res_df, row_res)
+      }
+    } else {
+      res_df <- process_result_row(
+        "Overall", m$TE.random, m$lower.random, m$upper.random, 
+        m$I2, m$pval.Q, m$pval.random, 
+        nrow(sub_data), length(unique(sub_data$ID))
+      )
+    }
+    print(res_df)
+    
+    
+   # Published bias diagnosis
+    cat("\n>>> Generating biased images...\n")
+    actual_groups <- unique(sub_data[[group_var]])
+    
+    theme_academic <- function() {
+      theme_classic(base_size = 12) + 
+        theme(
+          plot.title = element_text(face = "bold", size = 13, hjust = 0.5),
+          plot.subtitle = element_text(size = 10, hjust = 0.5, color = "gray30"),
+          axis.text = element_text(color = "black", size = 10),
+          axis.title = element_text(face = "bold", size = 11),
+          legend.position = "none",
+          panel.grid.major = element_line(color = "gray90", size = 0.2),
+          panel.grid.minor = element_blank()
+        )
+    }
+    
+    for (g in actual_groups) {
+      g_clean_name <- gsub("[^a-zA-Z0-9]", "_", g) 
+      g_data <- sub_data %>% filter(.data[[group_var]] == g)
+      
+      # Calculate the subgroup Meta
+      m_sub <- metabin(event.e = case_v, n.e = n_case_total, event.c = ctrl_v, n.c = n_ctrl_total,
+                       studlab = Study_Label, data = g_data, sm = "OR", method = "MH", random = TRUE, common = FALSE)
+      
+      # Extract data
+      plot_df <- data.frame(
+        studlab = m_sub$studlab,
+        TE = m_sub$TE, 
+        seTE = m_sub$seTE
+      )
+      
+      # Remove invalid data rows (rows where seTE is NA or Inf)
+      valid_rows_before <- nrow(plot_df)
+      plot_df <- plot_df %>% filter(is.finite(TE) & is.finite(seTE))
+      valid_rows_after <- nrow(plot_df)
+      
+      if(valid_rows_after < valid_rows_before) {
+        cat(sprintf("  ⚠️ Warning: %d studies in subgroup %s were automatically removed from the plot due to invalid standard error (SE).\n", 
+                    g, valid_rows_before - valid_rows_after))
+      }
+      
+      # Check again: Is the quantity sufficient after removal?
+      if (nrow(plot_df) < 3) {
+        cat(sprintf("  --> [Skip] Subgroup %s valid plotting points (N=%d) < 3, unable to analyze.\n", g, nrow(plot_df)))
+        next
+      }
+
+      pooled_TE <- m_sub$TE.random
+      
+      # Funnel Plot
+      max_se <- max(plot_df$seTE, na.rm = TRUE) * 1.1
+      
+      if(!is.finite(max_se)) {
+        cat("  ❌ Error: The calculation result for max_se is still invalid. Skip this graph.\n")
+        next
+      }
+
+      se_seq <- seq(0, max_se, length.out = 100)
+      ci95_lim <- 1.96 * se_seq
+      poly_df <- data.frame(x = c(pooled_TE - ci95_lim, rev(pooled_TE + ci95_lim)), y = c(se_seq, rev(se_seq)))
+      
+      p1 <- ggplot(plot_df, aes(x = TE, y = seTE)) +
+        geom_polygon(data = poly_df, aes(x = x, y = y), fill = "gray85", alpha = 0.5) +
+        geom_vline(xintercept = 0, linetype = "dashed", color = "black", size = 0.5) +
+        geom_vline(xintercept = pooled_TE, linetype = "longdash", color = "firebrick", size = 0.8) +
+        geom_point(shape = 21, fill = "white", color = "black", size = 2.5, stroke = 0.7) +
+        scale_y_reverse(expand = c(0, 0), limits = c(max_se, 0)) + 
+        labs(title = "Funnel Plot", subtitle = "Pseudo 95% CI", x = "LogOR", y = "SE") +
+        theme_academic()
+      
+      # Egger's Plot
+      plot_df$precision <- 1 / plot_df$seTE
+      plot_df$SND <- plot_df$TE / plot_df$seTE
+      
+      eg_label <- "Egger's: NA"
+      try({
+        eg_test <- metabias(m_sub, method="linreg")
+        eg_label <- sprintf("Egger's Test\nt = %.3f\nP = %.4f", eg_test$statistic, eg_test$p.value)
+      }, silent = TRUE)
+      
+      p2 <- ggplot(plot_df, aes(x = precision, y = SND)) +
+        geom_smooth(method = "lm", color = "steelblue", fill = "steelblue", alpha = 0.15, size = 0.6) +
+        geom_point(shape = 19, color = "black", size = 2, alpha = 0.7) +
+        annotate("text", x = Inf, y = Inf, label = eg_label, hjust = 1.1, vjust = 1.2, size = 3.5, fontface = "italic") +
+        labs(title = "Egger's Test", subtitle = "Regression", x = "Precision", y = "SND") +
+        theme_academic()
+      
+      # Begg's Plot
+      plot_df$Variance <- plot_df$seTE^2
+      
+      begg_label <- "Begg's: NA"
+      try({
+        begg_test <- metabias(m_sub, method="rank")
+        begg_label <- sprintf("Begg's Test\nz = %.3f\nP = %.4f", begg_test$statistic, begg_test$p.value)
+      }, silent = TRUE)
+      
+      p3 <- ggplot(plot_df, aes(x = Variance, y = TE)) +
+        geom_smooth(method = "loess", color = "darkorange", se = FALSE, linetype = "dashed", size = 0.6) +
+        geom_point(shape = 23, fill = "gray", color = "black", size = 2, stroke = 0.7) +
+        annotate("text", x = Inf, y = Inf, label = begg_label, hjust = 1.1, vjust = 1.2, size = 3.5, fontface = "italic") +
+        labs(title = "Begg's Test", subtitle = "Correlation", x = "Variance", y = "LogOR") +
+        theme_academic()
+      
+      # Patchwork
+      combined_plot <- (p1 + p2 + p3) + 
+        plot_annotation(
+          title = paste0("Publication Bias Analysis: ", g),
+          theme = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5))
+        )
+      
+      bias_filename <- paste0("Task", task_id, "_Epi", epi_val, "_", g_clean_name, "_Bias_3in1.png")
+      ggsave(filename = bias_filename, plot = combined_plot, width = 15, height = 5, dpi = 300)
+      
+      cat(sprintf("  --> [Bias Plots] Saved: %s\n", bias_filename))
+    }
+    
+  }, error = function(e) {
+    cat("❌ Analysis failed: \n")
+    print(e)
+  })
+}
+```
+
+```{r}
+# 1. Epi=0, VaccType
+run_count_meta(data_counts, epi_val=0, group_var="VaccType", 
+               group_levels=c("Trivalent", "Quadrivalent", "No distinction"), task_id=1)
+
+# 2. Epi=1, VaccType
+run_count_meta(data_counts, epi_val=1, group_var="VaccType", 
+               group_levels=c("Trivalent", "Quadrivalent", "No distinction"), task_id=2)
+
+# 3. Epi=0, Pathogen
+run_count_meta(data_counts, epi_val=0, group_var="Pathogen", 
+               group_levels=c("IAV", "IBV", "No distinction"), task_id=3)
+
+# 4. Epi=1, Pathogen
+run_count_meta(data_counts, epi_val=1, group_var="Pathogen", 
+               group_levels=c("IAV", "IBV", "No distinction"), task_id=4)
+
+# 5. Epi=0, Protect
+protect_levels <- c("Inpatient", "Outpatient", "Severe", "Death", "Unspecified")
+run_count_meta(data_counts, epi_val=0, group_var="Protect_final", 
+               group_levels=protect_levels, task_id=5)
+
+# 6. Epi=1, Protect
+run_count_meta(data_counts, epi_val=1, group_var="Protect_final", 
+               group_levels=protect_levels, task_id=6)
+
+# 7. Epi=0, Age_num
+run_count_meta(data_counts, epi_val=0, group_var="Age_num_final", 
+               group_levels=c("All ages", "0-17 years", "18-64 years", "≥65 years", "0-64 years &≥18 years"), task_id=7)
+
+# 8. Epi=1, Age_num
+run_count_meta(data_counts, epi_val=1, group_var="Age_num_final", 
+               group_levels=c("All ages", "0-17 years", "18-64 years", "≥65 years", "0-64 years &≥18 years"), task_id=8)
+
+# 9. Epi=0, WHO Region
+who_regions <- c(
+  "African Region (AFRO)" ,
+  "Eastern Mediterranean Region (EMRO)",
+  "European Region (EURO)"  ,
+  "Region of the Americas (AMRO)",
+  "South-East Asia Region (SEARO)",
+  "Western Pacific Region (WPRO)",
+  "Multi-region"
+)
+run_count_meta(data_counts, epi_val=0, group_var="WHO_final", 
+               group_levels=who_regions, task_id=9)
+
+# 10. Epi=1, WHO Region
+run_count_meta(data_counts, epi_val=1, group_var="WHO_final", 
+               group_levels=who_regions, task_id=10)
+
+# 11. Epi=0, Pathogen_specific
+run_count_meta(data_counts, epi_val=0, group_var="Pathogen_specific", 
+               group_levels=c("A(H3N2)", "A(H1N1)", "B(Victoria)", "B(Yamagata)"), task_id=11)
+
+# 12. Epi=1, Pathogen_specific
+run_count_meta(data_counts, epi_val=1, group_var="Pathogen_specific", 
+               group_levels=c("A(H3N2)", "A(H1N1)", "B(Victoria)", "B(Yamagata)"), task_id=12)
+```
+
+# =======================================================================
+# Part 3. Figure 3-Meta regression
+# =======================================================================
+# 1. Age
+```{r}
+data_for_analysis <- data_All %>%
+  # Encode 0-64 years and ≥18 years as 4 (Others)
+  mutate(Age_num = case_when(
+    Age_num %in% c(12, 23) ~ 4,
+    TRUE ~ Age_num
+  )) %>%
+  
+  # Filter the age groups to be analyzed
+  filter(Age_num %in% c(0, 1, 2, 3, 4))
+
+# Define analytic function
+analyze_age_group <- function(raw_data, age_target, age_label_text) {
+  
+  # Data cleaning and editing
+  dat <- raw_data %>%
+    filter(Age_num == age_target) %>% 
+    
+    # 1) Vaccine Type
+    mutate(VaccType_Code = case_when(
+      str_detect(VaccType, "No distinction") ~ 0,
+      str_detect(VaccType, "Trivalent") ~ 1,
+      str_detect(VaccType, "Quadrivalent") ~ 2,
+      str_detect(VaccType, "Other") ~ 3 
+    )) %>%
+    mutate(VaccType_Code = factor(VaccType_Code, levels = 0:3, 
+                                  labels = c("Unspecified", "Trivalent", "Quadrivalent", "Other"))) %>%
+    
+    # 2) Influenza Type
+    mutate(Pathogen_Code = case_when(
+      str_detect(Pathogen, "No distinction") ~ 0,
+      str_detect(Pathogen, "IAV") ~ 1,
+      str_detect(Pathogen, "IBV") ~ 2,
+      TRUE ~ 0 
+    )) %>%
+    mutate(Pathogen_Code = factor(Pathogen_Code, levels = 0:2, 
+                                  labels = c("Unspecified", "IAV", "IBV"))) %>%
+    
+    # 3. WHO Region
+    mutate(WHO_Code = case_when(
+      # --- 0. Mixed (Ref) ---
+      WHO %in% c(
+        "European Region (EURO), Western Pacific Region (WPRO)",
+        "Western Pacific Region (WPRO), Region of the Americas (AMRO), European Region (EURO)",
+        "European Region (EURO), Western Pacific Region (WPRO), Region of the Americas (AMRO), South-East Asia Region (SEARO)"
+      ) ~ 0,
+      
+      # AFRO
+      str_detect(WHO, "African Region|AFRO") ~ 1,
+      
+      # AMRO
+      str_detect(WHO, "Americas|AMRO") ~ 2,
+      
+      # EMRO
+      str_detect(WHO, "Eastern Mediterranean|EMRO") ~ 3,
+      
+      # EURO
+      str_detect(WHO, "European Region|EURO") ~ 4,
+      
+      # SEARO
+      str_detect(WHO, "South-East Asia Region \\(SEARO\\)") ~ 5,
+      
+      # WPRO
+      str_detect(WHO, "Western Pacific|WPRO") ~ 6
+    )) %>%
+    filter(!is.na(WHO_Code)) %>% 
+    # In the factor levels, 0 is ranked first, so the model will automatically set it as Intercept/Reference
+    mutate(WHO_Code = factor(WHO_Code, 
+                             levels = 0:6, 
+                             labels = c("Mixed", "AFRO", "AMRO", "EMRO", "EURO", "SEARO", "WPRO"))) %>%
+    
+    # 4. Period
+    mutate(Epi_Code = factor(Epi, levels = 0:1, labels = c("Pre_Pandemic", "Post_Pandemic"))) %>%
+    
+    # 5. Outcome
+    mutate(Protect_Code = case_when(
+      Protect == "Outpatient" ~ 1,
+      Protect == "Inpatient" ~ 2,
+      Protect %in% c("Severe", "Death", "Severe and Death") ~ 3,
+      Protect %in% c("Onset", "Outpatient and Inpatient") ~ 0
+    )) %>%
+    mutate(Protect_Code = factor(Protect_Code, 
+                                 levels = c(0, 1, 2, 3), 
+                                 labels = c("Unspecified", "Outpatient", "Inpatient", "Severe_Death")))
+  
+  # Weight calculation
+  dat <- dat %>%
+    mutate(
+      ci_nums = str_match(CI, "\\((-?[0-9.]+)%\\-(-?[0-9.]+)%\\)"),
+      Lower = as.numeric(ci_nums[,2]),
+      Upper = as.numeric(ci_nums[,3])
+    ) %>%
+    filter(!is.na(Lower) & !is.na(Upper)) %>%
+    mutate(
+      SE = (Upper - Lower) / 100 / 3.92,
+      Weight = 1 / (SE^2)
+    ) %>%
+    filter(is.finite(Weight) & Weight > 0)
+  
+  # Run the model
+  fit <- tryCatch({
+    lm(VE ~ VaccType_Code + Pathogen_Code + WHO_Code + Epi_Code + Protect_Code,
+       data = dat,
+       weights = Weight)
+  }, error = function(e) { return(NULL) })
+  
+  if(is.null(fit)) return(NULL)
+  
+  # Extract the results
+  res <- tidy(fit, conf.int = TRUE) %>%
+    mutate(Age_Label = age_label_text) 
+  
+  return(list(fit = fit, res = res))
+}
+
+# Batch run and store in a list
+model_objects <- list(
+  "All Ages"     = analyze_age_group(data_for_analysis, 0, "All Ages"),
+  "Children"     = analyze_age_group(data_for_analysis, 1, "Children"),
+  "Adults"       = analyze_age_group(data_for_analysis, 2, "Adults"),
+  "Older Adults" = analyze_age_group(data_for_analysis, 3, "Older Adults"),
+  "Others"       = analyze_age_group(data_for_analysis, 4, "Others")
+)
+
+model_data_all <- map_dfr(model_objects, ~ .x$res) %>%
+  mutate(Age_Label = factor(Age_Label, 
+                            levels = c("All Ages", "Children", "Adults", "Older Adults", "Others")))
+```
+
+# 2. Vaccine Type
+```{r}
+data_model_ready <- data_All %>%
+  # Encode 0-64 years and ≥18 years as 4 (Others)
+  mutate(Age_num = case_when(
+    Age_num %in% c(12, 23) ~ 4,
+    TRUE ~ Age_num
+  )) %>%
+  
+  # Filter the Vaccine Type groups to be analyzed
+  mutate(VaccType_Strat = case_when(
+    str_detect(VaccType, "No distinction") ~ 0,
+    str_detect(VaccType, "Trivalent") ~ 1,
+    str_detect(VaccType, "Quadrivalent") ~ 2,
+    str_detect(VaccType, "Other") ~ 3, 
+    TRUE ~ NA_real_ 
+  )) %>%
+  filter(!is.na(VaccType_Strat))
+
+# Define analytic function
+analyze_vaccine_group <- function(input_data, target_vacc_code, vacc_label_text) {
+  
+  # Data cleaning and editing
+  dat <- input_data %>%
+    filter(VaccType_Strat == target_vacc_code) %>% 
+    
+    # 1) Age
+    mutate(Age_Code = factor(Age_num, 
+                             levels = c(0, 1, 2, 3, 4),
+                             labels = c("All Ages", "Children", "Adults", "Older Adults", "Others"))) %>%
+    
+    # 2) Influenza Type
+    mutate(Pathogen_Code = case_when(
+      str_detect(Pathogen, "No distinction") ~ 0,
+      str_detect(Pathogen, "IAV") ~ 1,
+      str_detect(Pathogen, "IBV") ~ 2,
+      TRUE ~ 0 
+    )) %>%
+    mutate(Pathogen_Code = factor(Pathogen_Code, levels = 0:2, 
+                                  labels = c("Unspecified", "IAV", "IBV"))) %>%
+    
+    # 3) WHO Region
+    mutate(WHO_Code = case_when(
+      WHO %in% c(
+        "European Region (EURO), Western Pacific Region (WPRO)",
+        "Western Pacific Region (WPRO), Region of the Americas (AMRO), European Region (EURO)",
+        "European Region (EURO), Western Pacific Region (WPRO), Region of the Americas (AMRO), South-East Asia Region (SEARO)"
+      ) ~ 0,
+      
+      # AFRO
+      str_detect(WHO, "African Region|AFRO") ~ 1,
+      
+      # AMRO
+      str_detect(WHO, "Americas|AMRO") ~ 2,
+      
+      # EMRO
+      str_detect(WHO, "Eastern Mediterranean|EMRO") ~ 3,
+      
+      # EURO
+      str_detect(WHO, "European Region|EURO") ~ 4,
+      
+      # SEARO
+      str_detect(WHO, "South-East Asia Region \\(SEARO\\)") ~ 5,
+      
+      # WPRO
+      str_detect(WHO, "Western Pacific|WPRO") ~ 6
+    )) %>%
+    filter(!is.na(WHO_Code)) %>%
+    # In the factor levels, 0 is ranked first, so the model will automatically set it as Intercept/Reference
+    mutate(WHO_Code = factor(WHO_Code, 
+                             levels = 0:6, 
+                             labels = c("Mixed", "AFRO", "AMRO", "EMRO", "EURO", "SEARO", "WPRO"))) %>%
+    
+    # 4) Period
+    mutate(Epi_Code = factor(Epi, levels = 0:1, labels = c("Pre_Pandemic", "Post_Pandemic"))) %>%
+    
+    # 5) Outcome
+    mutate(Protect_Code = case_when(
+      Protect == "Outpatient" ~ 1,
+      Protect == "Inpatient" ~ 2,
+      Protect %in% c("Severe", "Death", "Severe and Death") ~ 3,
+      Protect %in% c("Onset", "Outpatient and Inpatient") ~ 0
+    )) %>%
+    mutate(Protect_Code = factor(Protect_Code, 
+                                 levels = c(0, 1, 2, 3), 
+                                 labels = c("Unspecified", "Outpatient", "Inpatient", "Severe_Death")))
+  
+  # Weight calculation
+  dat <- dat %>%
+    mutate(
+      ci_nums = str_match(CI, "\\((-?[0-9.]+)%\\-(-?[0-9.]+)%\\)"),
+      Lower = as.numeric(ci_nums[,2]),
+      Upper = as.numeric(ci_nums[,3])
+    ) %>%
+    filter(!is.na(Lower) & !is.na(Upper)) %>%
+    mutate(
+      SE = (Upper - Lower) / 100 / 3.92,
+      Weight = 1 / (SE^2)
+    ) %>%
+    filter(is.finite(Weight) & Weight > 0)
+  
+  # Run the model
+  fit <- tryCatch({
+    lm(VE ~ Age_Code + Pathogen_Code + WHO_Code + Epi_Code + Protect_Code,
+       data = dat,
+       weights = Weight)
+  }, error = function(e) return(NULL))
+  
+  if(is.null(fit)) return(NULL)
+  
+  # Extract the results
+  res <- tidy(fit, conf.int = TRUE) %>%
+    mutate(Vacc_Label = vacc_label_text) 
+  
+  return(res)
+}
+
+# Batch run and store in a list
+res_unspec <- analyze_vaccine_group(data_model_ready, 0, "Unspecified (Vaccine)")
+res_tri    <- analyze_vaccine_group(data_model_ready, 1, "Trivalent")
+res_quad   <- analyze_vaccine_group(data_model_ready, 2, "Quadrivalent")
+res_other  <- analyze_vaccine_group(data_model_ready, 3, "Other (Vaccine)")
+
+model_data_vacc <- bind_rows(res_unspec, res_tri, res_quad, res_other) %>%
+  mutate(Vacc_Label = factor(Vacc_Label, 
+                             levels = c("Unspecified (Vaccine)", "Trivalent", "Quadrivalent", "Other (Vaccine)")))
+```
+
+# 3. Influenza Type
+```{r}
+data_model_ready <- data_All %>%
+  # Encode 0-64 years and ≥18 years as 4 (Others)
+  mutate(Age_num = case_when(
+    Age_num %in% c(12, 23) ~ 4,
+    TRUE ~ Age_num
+  )) %>%
+  
+  # Filter the Influenza Type groups to be analyzed
+  mutate(Pathogen_Strat = case_when(
+    str_detect(Pathogen, "No distinction") ~ 0,
+    str_detect(Pathogen, "IAV") ~ 1,
+    str_detect(Pathogen, "IBV") ~ 2,
+    TRUE ~ NA_real_ 
+  )) %>%
+  filter(!is.na(Pathogen_Strat))
+
+# Define analytic function
+analyze_pathogen_group <- function(input_data, target_pathogen_code, pathogen_label_text) {
+  
+  # Data cleaning and editing
+  dat <- input_data %>%
+    filter(Pathogen_Strat == target_pathogen_code) %>% 
+    
+    # 1) Age
+    mutate(Age_Code = factor(Age_num, 
+                             levels = c(0, 1, 2, 3, 4),
+                             labels = c("All Ages", "Children", "Adults", "Older Adults", "Others"))) %>%
+    
+    # 2) Vaccine Type
+    mutate(VaccType_Code = case_when(
+      str_detect(VaccType, "No distinction") ~ 0,
+      str_detect(VaccType, "Trivalent") ~ 1,
+      str_detect(VaccType, "Quadrivalent") ~ 2,
+      str_detect(VaccType, "Other") ~ 3 
+    )) %>%
+    mutate(VaccType_Code = factor(VaccType_Code, 
+                                  levels = 0:3, 
+                                  labels = c("Unspecified", "Trivalent", "Quadrivalent", "Other"))) %>%
+    
+    # 3) WHO Region
+    mutate(WHO_Code = case_when(
+      WHO %in% c(
+        "European Region (EURO), Western Pacific Region (WPRO)",
+        "Western Pacific Region (WPRO), Region of the Americas (AMRO), European Region (EURO)",
+        "European Region (EURO), Western Pacific Region (WPRO), Region of the Americas (AMRO), South-East Asia Region (SEARO)"
+      ) ~ 0,
+      
+      # AFRO
+      str_detect(WHO, "African Region|AFRO") ~ 1,
+      
+      # AMRO
+      str_detect(WHO, "Americas|AMRO") ~ 2,
+      
+      # EMRO
+      str_detect(WHO, "Eastern Mediterranean|EMRO") ~ 3,
+      
+      # EURO
+      str_detect(WHO, "European Region|EURO") ~ 4,
+      
+      # SEARO
+      str_detect(WHO, "South-East Asia Region \\(SEARO\\)") ~ 5,
+      
+      # WPRO
+      str_detect(WHO, "Western Pacific|WPRO") ~ 6
+    )) %>%
+    filter(!is.na(WHO_Code)) %>%
+    # In the factor levels, 0 is ranked first, so the model will automatically set it as Intercept/Reference
+    mutate(WHO_Code = factor(WHO_Code, 
+                             levels = 0:6, 
+                             labels = c("Mixed", "AFRO", "AMRO", "EMRO", "EURO", "SEARO", "WPRO"))) %>%
+    
+    # 4) Period
+    mutate(Epi_Code = factor(Epi, levels = 0:1, labels = c("Pre_Pandemic", "Post_Pandemic"))) %>%
+    
+    # 5) Outcome
+    mutate(Protect_Code = case_when(
+      Protect == "Outpatient" ~ 1,
+      Protect == "Inpatient" ~ 2,
+      Protect %in% c("Severe", "Death", "Severe and Death") ~ 3,
+      Protect %in% c("Onset", "Outpatient and Inpatient") ~ 0
+    )) %>%
+    mutate(Protect_Code = factor(Protect_Code, 
+                                 levels = c(0, 1, 2, 3), 
+                                 labels = c("Unspecified", "Outpatient", "Inpatient", "Severe_Death")))
+  
+  # Weight calculation
+  dat <- dat %>%
+    mutate(
+      ci_nums = str_match(CI, "\\((-?[0-9.]+)%\\-(-?[0-9.]+)%\\)"),
+      Lower = as.numeric(ci_nums[,2]),
+      Upper = as.numeric(ci_nums[,3])
+    ) %>%
+    filter(!is.na(Lower) & !is.na(Upper)) %>%
+    mutate(
+      SE = (Upper - Lower) / 100 / 3.92,
+      Weight = 1 / (SE^2)
+    ) %>%
+    filter(is.finite(Weight) & Weight > 0)
+  
+  # Run the model
+  fit <- tryCatch({
+    lm(VE ~ Age_Code + VaccType_Code + WHO_Code + Epi_Code + Protect_Code,
+       data = dat,
+       weights = Weight)
+  }, error = function(e) return(NULL))
+  
+  if(is.null(fit)) return(NULL)
+  
+  # Extract the results
+  res <- tidy(fit, conf.int = TRUE) %>%
+    mutate(Pathogen_Label = pathogen_label_text) 
+  
+  return(res)
+}
+
+# Batch run and store in a list
+res_unspec  <- analyze_pathogen_group(data_model_ready, 0, "Unspecified (Pathogen)")
+res_iav     <- analyze_pathogen_group(data_model_ready, 1, "IAV")
+res_ibv     <- analyze_pathogen_group(data_model_ready, 2, "IBV")
+
+model_data_path <- bind_rows(res_unspec, res_iav, res_ibv) %>%
+  mutate(Pathogen_Label = factor(Pathogen_Label, 
+                                 levels = c("Unspecified (Pathogen)", "IAV", "IBV")))
+```
+
+# 4. WHO Region
+```{r}
+data_model_ready <- data_All %>%
+  # Encode 0-64 years and ≥18 years as 4 (Others)
+  mutate(Age_num = case_when(
+    Age_num %in% c(12, 23) ~ 4,
+    TRUE ~ Age_num
+  )) %>%
+  
+  # Filter the WHO Region groups to be analyzed
+  mutate(WHO_Strat = case_when(
+    WHO %in% c(
+        "European Region (EURO), Western Pacific Region (WPRO)",
+        "Western Pacific Region (WPRO), Region of the Americas (AMRO), European Region (EURO)",
+        "European Region (EURO), Western Pacific Region (WPRO), Region of the Americas (AMRO), South-East Asia Region (SEARO)"
+    ) ~ 0,
+
+    # AFRO
+    str_detect(WHO, "African Region|AFRO") ~ 1,
+    # AMRO
+    str_detect(WHO, "Americas|AMRO") ~ 2,
+    # EMRO
+    str_detect(WHO, "Eastern Mediterranean|EMRO") ~ 3,
+    # EURO
+    str_detect(WHO, "European Region|EURO") ~ 4,
+    # SEARO
+    str_detect(WHO, "South-East Asia Region \\(SEARO\\)") ~ 5,
+    # WPRO
+    str_detect(WHO, "Western Pacific|WPRO") ~ 6,
+    TRUE ~ NA_real_ 
+  )) %>%
+
+  filter(!is.na(WHO_Strat))
+
+# Define analytic function
+analyze_who_group <- function(input_data, target_who_code, who_label_text) {
+  dat <- input_data %>%
+    filter(WHO_Strat == target_who_code) %>% 
+    
+    # 1) Age
+    mutate(Age_Code = factor(Age_num, 
+                             levels = c(0, 1, 2, 3, 4),
+                             labels = c("All Ages", "Children", "Adults", "Older Adults", "Others"))) %>%
+    
+    # 2) Vaccine Type
+    mutate(VaccType_Code = case_when(
+      str_detect(VaccType, "No distinction") ~ 0,
+      str_detect(VaccType, "Trivalent") ~ 1,
+      str_detect(VaccType, "Quadrivalent") ~ 2,
+      str_detect(VaccType, "Other") ~ 3 
+    )) %>%
+
+    mutate(VaccType_Code = factor(VaccType_Code, 
+                                  levels = 0:3, 
+                                  labels = c("Unspecified", "Trivalent", "Quadrivalent", "Other"))) %>%
+
+    # 3) Influenza Type
+    mutate(Pathogen_Code = case_when(
+      str_detect(Pathogen, "No distinction") ~ 0,
+      str_detect(Pathogen, "IAV") ~ 1,
+      str_detect(Pathogen, "IBV") ~ 2,
+      TRUE ~ 0 
+    )) %>%
+
+    mutate(Pathogen_Code = factor(Pathogen_Code, levels = 0:2, 
+                                  labels = c("Unspecified", "IAV", "IBV"))) %>%
+
+    # 4) Period
+    mutate(Epi_Code = factor(Epi, levels = 0:1, labels = c("Pre_Pandemic", "Post_Pandemic"))) %>%
+    
+    # 5) Outcome
+    mutate(Protect_Code = case_when(
+      Protect == "Outpatient" ~ 1,
+      Protect == "Inpatient" ~ 2,
+      Protect %in% c("Severe", "Death", "Severe and Death") ~ 3,
+      Protect %in% c("Onset", "Outpatient and Inpatient") ~ 4
+    )) %>%
+
+    mutate(Protect_Code = factor(Protect_Code, 
+                                 levels = c(4, 1, 2, 3), 
+                                 labels = c("Unspecified", "Outpatient", "Inpatient", "Severe_Death")))
+
+  # Weight calculation
+  dat <- dat %>%
+    mutate(
+      ci_nums = str_match(CI, "\\((-?[0-9.]+)%\\-(-?[0-9.]+)%\\)"),
+      Lower = as.numeric(ci_nums[,2]),
+      Upper = as.numeric(ci_nums[,3])
+    ) %>%
+    filter(!is.na(Lower) & !is.na(Upper)) %>%
+    mutate(
+      SE = (Upper - Lower) / 100 / 3.92,
+      Weight = 1 / (SE^2)
+    ) %>%
+
+    filter(is.finite(Weight) & Weight > 0)
+
+  # Run the model
+  fit <- tryCatch({
+    lm(VE ~ Age_Code + VaccType_Code + Pathogen_Code + Epi_Code + Protect_Code,
+       data = dat,
+       weights = Weight)
+  }, error = function(e) return(NULL))
+  
+  if(is.null(fit)) return(NULL)
+
+  # Extract the results
+  res <- tidy(fit, conf.int = TRUE) %>%
+    mutate(WHO_Label = who_label_text) 
+  return(res)
+}
+
+# Batch run and store in a list
+res_mixed <- analyze_who_group(data_model_ready, 0, "Mixed Regions")
+res_afro  <- analyze_who_group(data_model_ready, 1, "AFRO")
+res_amro  <- analyze_who_group(data_model_ready, 2, "AMRO")
+res_emro  <- analyze_who_group(data_model_ready, 3, "EMRO")
+res_euro  <- analyze_who_group(data_model_ready, 4, "EURO")
+res_searo <- analyze_who_group(data_model_ready, 5, "SEARO")
+res_wpro  <- analyze_who_group(data_model_ready, 6, "WPRO")
+
+model_data_who <- bind_rows(res_mixed, res_afro, res_amro, res_emro, res_euro, res_searo, res_wpro) %>%
+  mutate(WHO_Label = factor(WHO_Label, 
+                            levels = c("Mixed Regions", "AFRO", "AMRO", "EMRO", "EURO", "SEARO", "WPRO")))
+```
+
+# 5. Clinical outcome
+```{r}
+data_model_ready <- data_All %>%
+  # Encode 0-64 years and ≥18 years as 4 (Others)
+  mutate(Age_num = case_when(
+    Age_num %in% c(12, 23) ~ 4,
+    TRUE ~ Age_num
+  )) %>%
+  
+  # Filter the Clinical outcome groups to be analyzed
+  mutate(Outcome_Strat = case_when(
+    Protect == "Outpatient" ~ 1,
+    Protect == "Inpatient" ~ 2,
+    Protect %in% c("Severe", "Death", "Severe and Death") ~ 3,
+    Protect %in% c("Onset", "Outpatient and Inpatient") ~ 4,
+    TRUE ~ NA_real_
+  )) %>%
+  filter(!is.na(Outcome_Strat))
+
+
+# Define analytic function
+analyze_outcome_group <- function(input_data, target_outcome_code, outcome_label_text) {
+  dat <- input_data %>%
+    filter(Outcome_Strat == target_outcome_code) %>% 
+    # 1) Age
+    mutate(Age_Code = factor(Age_num, 
+                             levels = c(0, 1, 2, 3, 4),
+                             labels = c("All Ages", "Children", "Adults", "Older Adults", "Others"))) %>%
+    
+    # 2) Vaccine Type
+    mutate(VaccType_Code = case_when(
+      str_detect(VaccType, "No distinction") ~ 0,
+      str_detect(VaccType, "Trivalent") ~ 1,
+      str_detect(VaccType, "Quadrivalent") ~ 2,
+      str_detect(VaccType, "Other") ~ 3 
+    )) %>%
+    mutate(VaccType_Code = factor(VaccType_Code, 
+                                  levels = 0:3, 
+                                  labels = c("Unspecified", "Trivalent", "Quadrivalent", "Other"))) %>%
+    
+    # 3) Influenza Type
+    mutate(Pathogen_Code = case_when(
+      str_detect(Pathogen, "No distinction") ~ 0,
+      str_detect(Pathogen, "IAV") ~ 1,
+      str_detect(Pathogen, "IBV") ~ 2,
+      TRUE ~ 0 
+    )) %>%
+    mutate(Pathogen_Code = factor(Pathogen_Code, levels = 0:2, 
+                                  labels = c("Unspecified", "IAV", "IBV"))) %>%
+    
+    # 4) WHO Region
+    mutate(WHO_Code = case_when(
+      WHO %in% c(
+        "European Region (EURO), Western Pacific Region (WPRO)",
+        "Western Pacific Region (WPRO), Region of the Americas (AMRO), European Region (EURO)",
+        "European Region (EURO), Western Pacific Region (WPRO), Region of the Americas (AMRO), South-East Asia Region (SEARO)"
+      ) ~ 0,
+      
+      # AFRO
+      str_detect(WHO, "African Region|AFRO") ~ 1,
+      
+      # AMRO
+      str_detect(WHO, "Americas|AMRO") ~ 2,
+      
+      # EMRO
+      str_detect(WHO, "Eastern Mediterranean|EMRO") ~ 3,
+      
+      # EURO
+      str_detect(WHO, "European Region|EURO") ~ 4,
+      
+      # SEARO
+      str_detect(WHO, "South-East Asia Region \\(SEARO\\)") ~ 5,
+      
+      # WPRO
+      str_detect(WHO, "Western Pacific|WPRO") ~ 6
+    )) %>%
+    filter(!is.na(WHO_Code)) %>% 
+    # In the factor levels, 0 is ranked first, so the model will automatically set it as Intercept/Reference
+    mutate(WHO_Code = factor(WHO_Code, 
+                             levels = 0:6, 
+                             labels = c("Mixed", "AFRO", "AMRO", "EMRO", "EURO", "SEARO", "WPRO"))) %>%
+    
+    # 5) Period
+    mutate(Epi_Code = factor(Epi, levels = 0:1, labels = c("Pre_Pandemic", "Post_Pandemic"))) 
+  
+  # Weight calculation
+  dat <- dat %>%
+    mutate(
+      ci_nums = str_match(CI, "\\((-?[0-9.]+)%\\-(-?[0-9.]+)%\\)"),
+      Lower = as.numeric(ci_nums[,2]),
+      Upper = as.numeric(ci_nums[,3])
+    ) %>%
+    filter(!is.na(Lower) & !is.na(Upper)) %>%
+    mutate(
+      SE = (Upper - Lower) / 100 / 3.92,
+      Weight = 1 / (SE^2)
+    ) %>%
+    filter(is.finite(Weight) & Weight > 0)
+  
+  # Run the model
+  fit <- tryCatch({
+    lm(VE ~ Age_Code + VaccType_Code + Pathogen_Code + WHO_Code + Epi_Code,
+       data = dat,
+       weights = Weight)
+  }, error = function(e) return(NULL))
+  
+  if(is.null(fit)) return(NULL)
+  
+  # Extract the results
+  res <- tidy(fit, conf.int = TRUE) %>%
+    mutate(Outcome_Label = outcome_label_text) 
+  
+  return(res)
+}
+
+# Batch run and store in a list
+res_outpatient  <- analyze_outcome_group(data_model_ready, 1, "Outpatient")
+res_inpatient   <- analyze_outcome_group(data_model_ready, 2, "Inpatient")
+res_severe      <- analyze_outcome_group(data_model_ready, 3, "Severe and Death")
+res_unspecified <- analyze_outcome_group(data_model_ready, 4, "Unspecified (Outcome)")
+
+model_data_outcome <- bind_rows(res_outpatient, res_inpatient, res_severe, res_unspecified) %>%
+  mutate(Outcome_Label = factor(Outcome_Label, 
+                                levels = c("Outpatient", 
+                                           "Inpatient", 
+                                           "Severe and Death", 
+                                           "Unspecified (Outcome)")))
+```
+
+# Plot Figure 3. Show the percentage of regression coefficients for the Period variable, categorized by subgroup.
+```{r}
+# Define layered plotting functions
+create_hierarchical_plot <- function(data, label_col, title_text, color_hex, desired_order = NULL) {
+  
+  # Extract data and clean labels
+  sub_data <- data %>%
+    filter(term == "Epi_CodePost_Pandemic") %>%
+    select(Label = !!sym(label_col), estimate, conf.low, conf.high)
+  
+  # Process sub-item tags
+  sub_data <- sub_data %>%
+    mutate(Label = case_when(
+      str_detect(Label, "Unspecified") ~ "   Unspecified",
+      
+      # 1) Age
+      str_detect(Label, "All Ages") ~ "   All Ages",
+      str_detect(Label, "Children") ~ "   0-17 years",      
+      str_detect(Label, "Older Adults") ~ "   ≥ 65 years",  
+      str_detect(Label, "Adults") ~ "   18-64 years",       
+      
+      # 2) WHO Region
+      Label == "SEARO" ~ "   SEARO",
+      Label == "EURO" ~ "   EURO",
+      Label == "AMRO" ~ "   AMRO",
+      Label == "WPRO" ~ "   WPRO",
+      
+      # 3) Outcome
+      Label == "Severe and Death" ~ "   Severe and Death",
+      
+      TRUE ~ paste0("   ", Label) 
+    ))
+  
+  # Set ref category
+  ref_row <- tibble(
+    Label = "Pre-pandemic (Ref)",
+    estimate = 0, conf.low = 0, conf.high = 0
+  )
+  
+  header_row <- tibble(
+    Label = "Pandemic/Post", 
+    estimate = NA, conf.low = NA, conf.high = NA 
+  )
+  
+  final_df <- bind_rows(ref_row, header_row, sub_data)
+  
+  # Set the order of Y-axis categories
+  if (!is.null(desired_order)) {
+    key_order <- paste0("   ", desired_order) 
+    matched_subgroups <- c()
+    for (key in key_order) {
+      found <- final_df$Label[str_detect(final_df$Label, fixed(key))]
+      if (length(found) > 0) matched_subgroups <- c(matched_subgroups, unique(found))
+    }
+    # rev() makes the first element of the list appear at the top of the chart
+    final_levels <- c(rev(matched_subgroups), "Pandemic/Post", "Pre-pandemic (Ref)")
+  } else {
+    current_subgroups <- sub_data$Label
+    final_levels <- c(rev(current_subgroups), "Pandemic/Post", "Pre-pandemic (Ref)")
+  }
+  
+  final_df$Label <- factor(final_df$Label, levels = final_levels)
+  final_df <- final_df %>% filter(!is.na(Label))
+
+  # Calculate the height of the background rectangle
+  n_levels <- length(levels(final_df$Label))
+  rect_ymax <- n_levels - 0.5
+
+  # Plot
+  p <- ggplot(final_df, aes(x = estimate, y = Label)) +
+    annotate("rect", xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = rect_ymax, fill = "#F2F2F2", alpha = 0.6) + 
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.8) + 
+    geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0.2, linewidth = 1, color = color_hex, na.rm = TRUE) +
+    geom_point(size = 4, color = color_hex, na.rm = TRUE) + 
+    scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+    labs(title = title_text, x = "Change in VE (Pandemic/Post - Pre)", y = "") +
+    theme_bw() + 
+    theme(
+      plot.title = element_text(size = 18, face = "bold", hjust = 0.5),
+      axis.text.y = element_text(size = 14, color = "black", face = "bold"),
+      axis.text.x = element_text(size = 14, color = "black"),
+      axis.title.x = element_text(size = 14, face = "bold", margin = margin(t = 10)),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_line(color = "white", linewidth = 0.5), 
+      panel.background = element_rect(fill = "white")
+    )
+  return(p)
+}
+
+# Five category charts combined into one
+cols <- c(Age = "#E41A1C", Vacc = "#377EB8", Path = "#4DAF4A", WHO = "#984EA3", Outcome = "#FF7F00")
+
+# 1) Age 
+p1 <- create_hierarchical_plot(model_data_all, "Age_Label", "Age", cols["Age"],
+  desired_order = c("All Ages", "0-17 years", "18-64 years", "≥ 65 years"))
+
+# 2) Vaccine Type
+p2 <- create_hierarchical_plot(model_data_vacc, "Vacc_Label", "Vaccine Type", cols["Vacc"],
+  desired_order = c("Trivalent", "Quadrivalent", "Unspecified"))
+
+# 3) Influenza Type
+p3 <- create_hierarchical_plot(model_data_path, "Pathogen_Label", "Influenza Type", cols["Path"],
+  desired_order = c("IAV", "IBV", "Unspecified"))
+
+# 4) WHO Region
+p4 <- create_hierarchical_plot(model_data_who, "WHO_Label", "WHO Region", cols["WHO"],
+  desired_order = c("EURO", "AMRO", "WPRO", "SEARO"))
+
+# 5) Outcome
+p5 <- create_hierarchical_plot(model_data_outcome, "Outcome_Label", "Clinical Outcome", cols["Outcome"],
+  desired_order = c("Outpatient", "Inpatient", "Severe and Death", "Unspecified"))
+
+# Merge and save
+layout_design <- "
+AB
+CD
+E#
+"
+final_plot <- p1 + p2 + p3 + p4 + p5 + plot_layout(design = layout_design)
+print(final_plot)
+ggsave("Meta_Regression_5_Categories_Final.png", final_plot, width = 14, height = 16, dpi = 1200)
+```
+
+# =======================================================================
+# Part 4. Figure 4-Lineage-Protection Correlation in Northern Seasons
+# =======================================================================
+# 1. Pigure 4a. 
+# 1) Meta-analysis of each flu season from 2010 to 2025
+```{r}
+# Filter rows from data_All where the Pathogen column is "IBV"
+data_all <- data_All %>%
+  filter(Pathogen == "IBV")
+
+# Name Cases Vaccinated, Cases Unvaccinated, Controls Vaccinated, Controls Unvaccinated columns uniformly
+data_all <- data_all %>%
+  rename(
+    Season = Season,
+    case_vac = `Cases Vaccinated`,       
+    case_unvac = `Cases Unvaccinated`,   
+    ctrl_vac = `Controls Vaccinated`,    
+    ctrl_unvac = `Controls Unvaccinated` 
+  )
+
+# Define the list of seasons to be analyzed
+target_seasons <- c(
+  "2010-2011", "2011-2012", "2012-2013", "2013-2014", "2014-2015",
+  "2015-2016", "2016-2017", "2017-2018", "2018-2019", "2019-2020",
+  "2020-2021", "2021-2022", "2022-2023", "2023-2024", "2024-2025"
+)
+
+# Initialize an empty list to store the results
+results_list <- list()
+
+# Process each season in a loop
+for (s in target_seasons) {
+  
+  # Extract a subset of data for the corresponding season
+  sub_data <- data_all %>% filter(Season == s)
+  
+  # Check if there is data for this season, and if the amount of data is sufficient for analysis (at least one row of data is required)
+  if (nrow(sub_data) > 0) {
+    
+    # Run the meta-analysis
+    # fixed = FALSE, random = TRUE --> Use random effects model
+    tryCatch({
+      m <- metabin(
+        event.e = case_vac,              
+        n.e = case_vac + ctrl_vac,       
+        event.c = case_unvac,            
+        n.c = case_unvac + ctrl_unvac,   
+        data = sub_data,
+        studlab = paste(Author, ID, sep="-"), 
+        sm = "OR",
+        method = "MH",
+        fixed = FALSE,
+        random = TRUE
+      )
+      
+      # Extract the results
+      res <- data.frame(
+        Season = s,
+        Studies_Count = m$k,                         # Number of studies included
+        Unique_ID_Count = dplyr::n_distinct(sub_data$ID),
+        OR = exp(m$TE.random),                       # Pooled OR
+        CI_Lower = exp(m$lower.random),              # Lower bound of the 95% CI
+        CI_Upper = exp(m$upper.random),              # Upper bound of the 95% CI
+        I2 = m$I2 * 100,                             # Heterogeneity I^2 (percentage)
+        P_value_Heterogeneity = m$pval.Q,            # Heterogeneity test p-value
+        P_value_Effect = m$pval.random               # Effect value test p-value
+      )
+      
+      results_list[[s]] <- res
+      
+    }, error = function(e) {
+      message(paste("Error processing season:", s, "-", e$message))
+    })
+    
+  } else {
+    message(paste("No data found for season:", s))
+  }
+}
+
+# Merge all results and output
+final_table <- do.call(rbind, results_list)
+final_table$OR <- round(final_table$OR, 6)
+final_table$CI_Lower <- round(final_table$CI_Lower, 6)
+final_table$CI_Upper <- round(final_table$CI_Upper, 6)
+final_table$I2 <- round(final_table$I2, 6)
+final_table$P_value_Effect <- format.pval(final_table$P_value_Effect, eps = 0.001, digits = 6)
+
+print(final_table)
+```
+
+# 2) Using WHO Northern Hemisphere testing data, the proportions of B/Yamagata and B/Victoria, and IAV and IBV were calculated
+```{r}
+# Load data
+df <- read.csv("D:FlunetData_Northern Hemisphere_All Sites_for_01 October 2010 to 30 September 2025.csv", check.names = FALSE)
+
+# Data cleaning and definition of flu season
+df_clean <- df %>%
+  mutate(Date = ymd(`Week start date`)) %>%
+  mutate(
+    Year = year(Date),
+    Month = month(Date),
+    # The flu season lasts from October to September of the following year
+    Season_Start_Year = ifelse(Month >= 10, Year, Year - 1),
+    Season_Label = paste0(Season_Start_Year, "-", Season_Start_Year + 1)
+  )
+
+# Data compiled by flu season
+df_seasonal <- df_clean %>%
+  group_by(Season_Label) %>%
+  summarise(
+    Total_Pos = sum(`Influenza positive`, na.rm = TRUE),
+    
+    # Total number of each subtype of influenza A according to the flu season
+    A_H1pdm09 = sum(`A (H1N1)pdm09`, na.rm = TRUE),
+    A_H3      = sum(`A (H3)`, na.rm = TRUE),
+    A_Unsub   = sum(`A not subtyped`, na.rm = TRUE),
+    
+    # Total number of each subtype of influenza B according to the flu season
+    B_Vic     = sum(`B (Victoria)`, na.rm = TRUE),
+    B_Yam     = sum(`B (Yamagata)`, na.rm = TRUE),
+    B_Unsub   = sum(`B (lineage not determined)`, na.rm = TRUE),
+    
+    # Total number of type A
+    A_Total   = A_H1pdm09 + A_H3 + A_Unsub,
+    
+    # Total number of type B
+    B_Total   = B_Vic + B_Yam + B_Unsub
+  ) %>%
+  ungroup()
+
+# Calculate the proportion
+df_result <- df_seasonal %>%
+  mutate(
+    Prop_A_Total = (A_Total / Total_Pos),
+    Prop_B_Total = (B_Total / Total_Pos),
+
+    # Proportion of each subtype
+    Prop_A_H1pdm09 = (A_H1pdm09 / Total_Pos),
+    Prop_A_H3      = (A_H3 / Total_Pos),
+    Prop_A_Unsub   = (A_Unsub / Total_Pos),
+    
+    Prop_B_Vic     = (B_Vic / Total_Pos),
+    Prop_B_Yam     = (B_Yam / Total_Pos),
+    Prop_B_Unsub   = (B_Unsub / Total_Pos),
+    
+    # Proportion of B lineage
+    Prob_Vic_within_B = ifelse(B_Total > 0, B_Vic / B_Total, 0),
+    Prob_Yam_within_B = ifelse(B_Total > 0, B_Yam / B_Total, 0)
+  )
+
+print("results of influenza subtypes and total influenza A and B during the flu season：")
+print(df_result %>% 
+        select(Season_Label, Prop_A_Total, Prop_B_Total, starts_with("Prop_"), starts_with("Prob_")))
+
+# Export results
+ write.csv(df_result, "seasonal_flu_statistics.csv", row.names = FALSE)
+```
+
+```{r}
+# Load data
+df <- data.frame(
+  Season = c("2010-2011", "2011-2012", "2012-2013", "2013-2014", "2014-2015", 
+             "2015-2016", "2016-2017", "2017-2018", "2019-2020", "2022-2023", 
+             "2023-2024", "2024-2025"),
+  B_Victoria = c(0.83, 0.68, 0.19, 0.14, 0.03, 0.70, 0.46, 0.10, 0.98, 1.00, 1.00, 1.00),
+  B_Yamagata = c(0.17, 0.32, 0.81, 0.86, 0.97, 0.30, 0.54, 0.90, 0.02, 0.00, 0.00, 0.00),
+  VE_Raw = c("51%", "37%", "51%", "40%", "48%", "39%", "49%", "37%", "60%", "82%", "73%", "72%"),
+  CI_Raw = c("(41%, 60%)", "(26%, 46%)", "(47%, 56%)", "(27%, 50%)", "(44%, 52%)", 
+             "(34%, 44%)", "(45%, 53%)", "(34%, 40%)", "(56%, 63%)", "(78%, 86%)", 
+             "(70%, 76%)", "(66%, 78%)"),
+  Recommendation = c("B/Victoria", "B/Victoria", "B/Yamagata", "B/Yamagata", "B/Yamagata", 
+                     "B/Yamagata", "B/Victoria", "B/Victoria", "B/Victoria", "B/Victoria", 
+                     "B/Victoria", "B/Victoria")
+)
+
+AB_Data <- data.frame(
+  IAV = c(0.74, 0.69, 0.71, 0.79, 0.77, 0.66, 0.82, 0.57, 0.63, 0.88, 0.77, 0.83),
+  IBV = c(0.26, 0.31, 0.29, 0.21, 0.23, 0.34, 0.18, 0.43, 0.37, 0.12, 0.23, 0.17)
+)
+
+# Data cleaning and coordinate calculation
+df_clean <- df %>%
+  bind_cols(AB_Data) %>%
+  mutate(
+    VE_val = as.numeric(str_replace(VE_Raw, "%", "")),
+    CI_low = as.numeric(str_extract(CI_Raw, "\\d+")), 
+    CI_high = as.numeric(str_extract(CI_Raw, "(?<=, )\\d+")),
+    Dominant = ifelse(B_Victoria >= 0.5, "B/Victoria", "B/Yamagata"),
+    Is_Match = Recommendation == Dominant,
+    Match_Symbol = ifelse(Is_Match, "✓", "✕"),
+    Match_Color = ifelse(Is_Match, "Match", "Mismatch"),
+    x_num = as.numeric(as.factor(Season)), 
+    Star_Y = ifelse(Recommendation == "B/Victoria", B_Victoria / 2, B_Victoria + (B_Yamagata / 2)),
+    
+    # Draw the pie chart above
+    r_offset = 0.10,
+    angle_A = pi/2 - (IAV * pi),
+    lab_x = x_num + r_offset * cos(angle_A),
+    lab_y = 0.5 + r_offset * sin(angle_A),
+    label_text_A = scales::percent(IAV, accuracy = 1)
+  )
+
+df_long <- df_clean %>%
+  select(Season, B_Victoria, B_Yamagata) %>%
+  pivot_longer(cols = c("B_Victoria", "B_Yamagata"), 
+               names_to = "Lineage", 
+               values_to = "Proportion") %>%
+  mutate(Lineage = factor(Lineage, levels = c("B_Yamagata", "B_Victoria")))
+
+cols_lineage <- c("B_Victoria" = "#7494BC", "B_Yamagata" = "#DE9F83")
+cols_match   <- c("Match" = "#009E73", "Mismatch" = "#D55E00") 
+cols_AB      <- c("IAV" = "#999999", "IBV" = "#E15759")
+coeff <- 100
+
+p_top <- ggplot() +
+  geom_scatterpie(data = df_clean, 
+                  aes(x = x_num, y = 0.5, group = Season), 
+                  cols = c("IAV", "IBV"), 
+                  pie_scale = 1.3, 
+                  color = "white", 
+                  linewidth = 0.2) +
+  
+  geom_text(data = df_clean,
+            aes(x = lab_x, y = lab_y, label = label_text_A),
+            color = "white", 
+            fontface = "bold",
+            size = 4.5) +   
+  
+  scale_fill_manual(name = NULL, values = cols_AB) +
+  
+  coord_fixed(ratio = 1, xlim = c(0.5, 12.5), ylim = c(0.2, 0.8), expand = FALSE) +
+  
+  theme_minimal(base_size = 20) +
+  theme(
+    axis.title = element_blank(),
+    axis.text = element_text(color = "transparent"), 
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    legend.position = "top",
+    panel.background = element_rect(fill = "transparent", color = NA),
+    plot.background = element_rect(fill = "transparent", color = NA),
+    plot.margin = margin(t=10, b = -60, l = 5.5, r = 5.5) 
+  )
+
+# Draw the bar chart below
+p_bottom <- ggplot() +
+  annotate("rect", xmin = 9.5, xmax = Inf, ymin = -Inf, ymax = Inf, 
+           fill = "gray95") +
+
+  geom_hline(yintercept = seq(0, 1, 0.2), color = "gray80", linetype = "dashed") +
+
+  geom_col(data = df_long, aes(x = Season, y = Proportion, fill = Lineage), 
+           width = 0.6, alpha = 0.85) +
+  scale_fill_manual(name = NULL, values = cols_lineage, labels = c("B/Yamagata", "B/Victoria")) +
+  
+  geom_text(data = df_clean, aes(x = Season, y = 1.03, label = Match_Symbol, color = Match_Color), 
+            size = 7, fontface = "bold") + 
+  scale_color_manual(values = cols_match, guide = "none") +
+  
+  geom_line(data = df_clean, aes(x = Season, y = VE_val / coeff, group = 1, linetype = "VE"), 
+            color = "#CC0000", linewidth = 1) +
+  geom_point(data = df_clean, aes(x = Season, y = VE_val / coeff), 
+             color = "#CC0000", size = 2) +
+  geom_errorbar(data = df_clean, 
+                aes(x = Season, ymin = CI_low / coeff, ymax = CI_high / coeff), 
+                color = "#CC0000", width = 0.2) +
+  scale_linetype_manual(name = NULL, values = c("VE" = "solid")) +
+  
+  geom_text(data = df_clean, aes(x = Season, y = Star_Y, label = "★"), 
+            color = "white", size = 7, fontface = "bold") +
+  
+  scale_y_continuous(
+    name = "Proportion of B Lineages",
+    breaks = seq(0, 1, 0.2), 
+    expand = c(0, 0),
+    sec.axis = sec_axis(~ . * coeff, 
+                        name = "VE against IBV infection (%)", 
+                        breaks = seq(0, 100, 20)) 
+  ) +
+  
+  coord_cartesian(ylim = c(0, 1), clip = "off") + 
+  
+  theme_minimal(base_size = 20) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+    axis.line.x = element_line(color = "black"),       
+    axis.line.y.left = element_line(color = "black"),  
+    axis.line.y.right = element_line(color = "#CC0000"), 
+    axis.ticks = element_line(color = "black"),        
+    axis.ticks.y.right = element_line(color = "#CC0000"), 
+    axis.ticks.length = unit(0.2, "cm"),               
+    axis.text.y.right = element_text(color = "#CC0000"),
+    axis.title.y.right = element_text(color = "#CC0000"),
+
+    panel.grid.major.y = element_blank(), 
+    panel.grid.major.x = element_blank(), 
+    panel.grid.minor = element_blank(),   
+    plot.margin = margin(t = 2, l = 5.5, r = 5.5) 
+  )
+
+# Combine pie chart and column chart
+p <- p_top / p_bottom + 
+  plot_layout(heights = c(1, 7), guides = "collect") & 
+  theme(
+    legend.position = "top", 
+    legend.box = "horizontal",
+    legend.text = element_text(size = 16, margin = margin(r = 45, unit = "pt")), 
+    legend.spacing.x = unit(0.8, "cm"),
+    legend.margin = margin(b = -10)
+  )
+print(p)
+
+# Export
+ggsave("Vaccine_Match_with_Pie.png", p, width = 14, height = 7, dpi = 1200)
+```
+
+# 2. Pigure 4b+4c
+# Three groups: pre-pandemic matched, pre-pandemic mismatched, and post-pandemic matched
+```{r}
+# Filter rows from data_All where the Pathogen column is "IBV"
+data_all <- data_All %>%
+  filter(Pathogen == "IBV")
+
+# In Pigure 4b, keep this line of code when analyzing IBV; in Pigure 4c, comment out this line of code when analyzing overall influenza
+data_all <- data_all %>%
+  rename(
+    Season = Season,                            
+    case_vac = `Cases Vaccinated`,               
+    case_unvac = `Cases Unvaccinated`,           
+    ctrl_vac = `Controls Vaccinated`,            
+    ctrl_unvac = `Controls Unvaccinated`         
+  )
+
+# Define the list of seasons to be analyzed
+period_groups <- list(
+  "Period_1_Mixed" = c("2010-2011", "2011-2012", "2012-2013", "2013-2014", 
+                       "2014-2015", "2018-2019", "2019-2020"),
+  
+  "Period_2_Mid"   = c("2015-2016", "2016-2017", "2017-2018"),
+  
+  "Period_3_Post"  = c("2020-2021", "2021-2022", "2022-2023", "2023-2024", "2024-2025")
+)
+
+# Initialize an empty list to store the results
+results_list <- list()
+
+# Process each season in a loop
+for (group_name in names(period_groups)) {
+  # Get the list of years contained in the current group
+  current_seasons <- period_groups[[group_name]]
+  # Extract all data within the current time period
+  sub_data <- data_all %>% filter(Season %in% current_seasons)
+  # Check the data volume (at least one row of data is required)
+  if (nrow(sub_data) > 0) {
+  # Print the error message
+    message(paste("Processing group:", group_name, "- includes", nrow(sub_data), "rows of data."))
+    
+    # Calculate the number of studies included
+    if("ID" %in% colnames(sub_data)){
+      n_literature <- length(unique(sub_data$ID))
+    } else {
+      n_literature <- NA 
+      warning("Column 'ID' not found in data.")
+    }
+    
+    # Calculate the total data volume (total number of samples = sum of all 4 cells)
+    # na.rm = TRUE, handle null values to prevent calculation errors
+    n_total_subjects <- sum(sub_data$case_vac, sub_data$case_unvac, 
+                            sub_data$ctrl_vac, sub_data$ctrl_unvac, na.rm = TRUE)
+    
+    # Run the meta-analysis
+    tryCatch({
+      m <- metabin(
+        event.e = case_vac,              
+        n.e = case_vac + ctrl_vac,       
+        event.c = case_unvac,            
+        n.c = case_unvac + ctrl_unvac,   
+        data = sub_data,
+        studlab = paste(Author, Season, sep=" "), 
+        sm = "OR",
+        method = "MH",
+        fixed = FALSE,
+        random = TRUE
+      )
+      
+      # Extract the results
+      res <- data.frame(
+        Period_Group = group_name,           # Group name
+        Unique_Studies_ID = n_literature,    # Number of non-repeating studies included (based on ID)
+        Total_Subjects = n_total_subjects,   # Total participants included
+        Data_Rows_k = m$k,                   # Number of data rows included
+        OR = exp(m$TE.random),               # Pooled OR
+        CI_Lower = exp(m$lower.random),      # Lower bound of the 95% CI
+        CI_Upper = exp(m$upper.random),      # Upper bound of the 95% CI
+        VE_Estimate = (1 - exp(m$TE.random)) * 100, # Pooled VE
+        I2 = m$I2 * 100,                     # Heterogeneity I^2 (percentage)
+        P_value_Heterogeneity = m$pval.Q,    # Heterogeneity test p-value
+        P_value_Effect = m$pval.random       # Effect value test p-value
+      )
+      
+      results_list[[group_name]] <- res
+      
+    }, error = function(e) {
+      message(paste("Error processing group:", group_name, "-", e$message))
+    })
+    
+  } else {
+    message(paste("No data found for group:", group_name))
+  }
+}
+
+# Merge all results and output
+ final_table <- do.call(rbind, results_list)
+ print(final_table)
+```
+
+```{r}
+# Load data
+df <- data.frame(
+  Group = c("Pre-pandemic (matched)", "Pre-pandemic (not matched)", "Pandemic/Post (matched)"),
+  VE = c(0.49, 0.40, 0.75),       # Pooled VE against IBV infection
+#  VE = c(0.40, 0.38, 0.45),       # Pooled VE against overall influenza infection
+  Lower = c(0.46, 0.38, 0.73),    # against IBV
+#  Lower = c(0.39, 0.36, 0.43),    # against overall influenza
+  Upper = c(0.51, 0.43, 0.78)     # against IBV
+#  Upper = c(0.42, 0.39, 0.47)     # against overall influenza
+)
+
+# Convert data to percentages
+df$VE <- df$VE * 100
+df$Lower <- df$Lower * 100
+df$Upper <- df$Upper * 100
+
+# Fixed X-axis order
+df$Group <- factor(df$Group, levels = c("Pre-pandemic (matched)", 
+                                        "Pre-pandemic (not matched)", 
+                                        "Pandemic/Post (matched)"))
+
+# Plot
+p <- ggplot(df, aes(x = Group, y = VE)) +
+  annotate("rect", xmin = 2.5, xmax = Inf, ymin = -Inf, ymax = Inf, 
+           fill = "gray95") +
+  geom_hline(yintercept = seq(35, 80, by = 10), 
+             color = "gray80", linetype = "dashed") +
+  geom_errorbar(aes(ymin = Lower, ymax = Upper), 
+                width = 0.15, 
+                size = 0.8, 
+                color = "#333333") + 
+  geom_point(size = 3, color = "#2E86C1") + 
+  
+  scale_x_discrete(labels = c(
+    "Pre-pandemic (matched)"     = "Pre-pandemic\n(matched)",
+    "Pre-pandemic (not matched)" = "Pre-pandemic\n(not matched)",
+    "Pandemic/Post (matched)"    = "Pandemic/Post\n(matched)"
+  )) +
+  
+  scale_y_continuous(limits = c(35, 80),                      
+                     breaks = seq(35, 80, by = 10),            
+                     labels = function(x) paste0(x, "%")) +    
+
+  labs(x = NULL, 
+       y = "VE against IBV infection (%)") +
+
+  theme_minimal(base_size = 14) + 
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    axis.title = element_text(face = "bold"),
+    axis.text.x = element_text(color = "black", size = 14, margin = margin(t = 5)),
+    axis.text.y = element_text(color = "black"),
+    axis.ticks = element_line(color = "black", size = 0.8), 
+    axis.ticks.length = unit(0.2, "cm"),                    
+    panel.grid.major.y = element_blank(), 
+    panel.grid.minor.y = element_blank(),
+    panel.grid.major.x = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, size = 1)
+  )
+
+print(p)
+ggsave("Group_match_IBV.png", p, width = 8, height = 4, dpi = 1200)
+# ggsave("Group_match_influenza.png", p, width = 8, height = 4, dpi = 1200)
+```
+
+# =======================================================================
+# Part 5. Figure S1-Geographic distribution of included studies
+# =======================================================================
+# Figure S1a
+```{r}
+# Load country frequency data
+country_data <- data.frame(
+  Country = c("United States", "Spain", "Canada", "Australia", "China", 
+              "United Kingdom", "France", "Italy", "Portugal", "Romania", 
+              "Netherlands", "Japan", "Ireland", "Croatia", "Germany", 
+              "Hungary", "Poland", "Lithuania", "Finland", "Sweden", 
+              "Denmark", "Israel", "Brazil", "Argentina", "Chile", 
+              "Paraguay", "Russian Federation", "New Zealand", "Greece", "South Africa", 
+              "Mexico", "Peru", "Turkey", "India", "Saudi Arabia", 
+              "South Korea", "Colombia", "Czech Republic", "Austria", "Thailand", 
+              "Panama", "Honduras", "El Salvador", "Costa Rica"),
+  Frequency = c(63, 47, 26, 20, 29, 
+                17, 15, 14, 14, 14, 
+                12, 11, 10, 10, 9, 
+                9, 8, 7, 7, 6, 
+                6, 5, 4, 3, 3, 
+                3, 3, 3, 3, 2, 
+                2, 2, 2, 2, 2, 
+                2, 2, 2, 1, 1, 
+                1, 1, 1, 1),
+  stringsAsFactors = FALSE
+)
+
+# Obtain world map data
+world_full <- ne_countries(scale = "medium", returnclass = "sf") %>%
+  filter(continent != "Antarctica")
+
+# Country name mapping
+name_mapping <- c(
+  "United States" = "United States of America",
+  "Russian Federation" = "Russia",
+  "Czech Republic" = "Czechia"
+)
+
+country_data <- country_data %>%
+  mutate(Country_matched = ifelse(Country %in% names(name_mapping), 
+                                  name_mapping[Country], 
+                                  Country))
+
+# Merge the frequency data into the map data
+world_freq <- world_full %>%
+  left_join(country_data, by = c("name" = "Country_matched"))
+
+# Calculate the national center point, place the data
+country_centroids <- world_freq %>%
+  filter(!is.na(Frequency)) %>%
+  mutate(
+    country_name = name,
+    freq_value = Frequency
+  ) %>%
+  select(country_name, freq_value, geometry) %>%
+  {suppressWarnings(st_centroid(.))} %>%
+  mutate(
+    X = st_coordinates(.)[, 1],
+    Y = st_coordinates(.)[, 2]
+  ) %>%
+  st_drop_geometry()
+
+# Plot
+p <- ggplot() +
+  # Plot all countries (countries without data are shown in light gray)
+  geom_sf(data = world_freq %>% filter(is.na(Frequency)), 
+          fill = "gray95", 
+          color = "gray80", 
+          size = 0.1) +
+  # Plot the countries with data (colored by frequency, using a red gradient)
+  geom_sf(data = world_freq %>% filter(!is.na(Frequency)), 
+          aes(fill = Frequency), 
+          color = "gray30", 
+          size = 0.2) +
+  # Add numerical labels (for countries with available data)
+  geom_text(data = country_centroids, 
+            aes(x = X, y = Y, label = freq_value), 
+            size = 5, 
+            fontface = "bold",
+            color = "black",
+            check_overlap = TRUE) +
+  # Red gradient
+  scale_fill_gradient(
+    low = "#FEE5D9",      
+    high = "#A50F15",     
+    name = "Frequency",
+    breaks = seq(0, 70, by = 10), 
+    limits = c(0, 70),
+    na.value = "gray95"
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 12),
+    legend.key.height = unit(1, "cm"),
+    legend.key.width = unit(0.4, "cm"),
+    plot.margin = margin(10, 10, 10, 10),
+    plot.background = element_rect(fill = "white", color = NA)
+  ) +
+  coord_sf(expand = FALSE, ylim = c(-60, 85), xlim = c(-180, 180))
+
+print(p)
+ggsave("Map_before.png", p, width = 14, height = 7, dpi = 1200, bg = "white")
+```
+
+# Figure S1b
+```{r}
+# Load country frequency data
+country_data <- data.frame(
+  Country = c("United States", "Spain", "China", "Italy", "United Kingdom", 
+              "France", "Germany", "Ireland", "Netherlands", "Portugal", 
+              "Croatia", "Romania", "Denmark", "Sweden", "Chile", 
+              "Paraguay", "Uruguay", "Argentina", "Brazil", "Belgium", 
+              "Lithuania", "Malta", "Hungary", "South Korea", "Thailand", 
+              "Australia", "Canada", "Japan", "New Zealand", "Russian Federation"),
+  Frequency = c(17, 11, 11, 7, 4, 
+                4, 4, 4, 4, 4, 
+                4, 3, 3, 3, 3, 
+                3, 3, 3, 3, 3, 
+                2, 2, 2, 2, 2, 
+                2, 2, 1, 1, 1),
+  stringsAsFactors = FALSE
+)
+
+# Obtain world map data
+world_full <- ne_countries(scale = "medium", returnclass = "sf") %>%
+  filter(continent != "Antarctica")
+
+# Country name mapping
+name_mapping <- c(
+  "United States" = "United States of America",
+  "United Kingdom" = "United Kingdom",
+  "Russian Federation" = "Russia",
+  "South Korea" = "South Korea",
+  "Czech Republic" = "Czechia"
+)
+
+country_data <- country_data %>%
+  mutate(Country_matched = ifelse(Country %in% names(name_mapping), 
+                                  name_mapping[Country], 
+                                  Country))
+
+# Merge the frequency data into the map data
+world_freq <- world_full %>%
+  left_join(country_data, by = c("name" = "Country_matched"))
+
+# Calculate the national center point, place the data
+country_centroids <- world_freq %>%
+  filter(!is.na(Frequency)) %>%
+  mutate(
+    country_name = name,
+    freq_value = Frequency
+  ) %>%
+  select(country_name, freq_value, geometry) %>%
+  {suppressWarnings(st_centroid(.))} %>%
+  mutate(
+    X = st_coordinates(.)[, 1],
+    Y = st_coordinates(.)[, 2]
+  ) %>%
+  st_drop_geometry()
+
+# Plot
+p <- ggplot() +
+  # Plot all countries (countries without data are shown in light gray)
+  geom_sf(data = world_freq %>% filter(is.na(Frequency)), 
+          fill = "gray95", 
+          color = "gray80", 
+          size = 0.1) +
+  # Plot the countries with data (colored by frequency, using a blue gradient)
+  geom_sf(data = world_freq %>% filter(!is.na(Frequency)), 
+          aes(fill = Frequency), 
+          color = "gray30", 
+          size = 0.2) +
+  # Add numerical labels (for countries with available data)
+  geom_text(data = country_centroids, 
+            aes(x = X, y = Y, label = freq_value), 
+            size = 5, 
+            fontface = "bold",
+            color = "black",
+            check_overlap = TRUE) +
+  # Blue gradient
+  scale_fill_gradient(
+    low = "#DEEBF7",      
+    high = "#08519C",     
+    name = "Frequency",
+    breaks = seq(0, 20, by = 5), 
+    limits = c(0, 20),
+    na.value = "gray95"
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 12),
+    legend.key.height = unit(1.2, "cm"),
+    legend.key.width = unit(0.4, "cm"),
+    plot.margin = margin(10, 10, 10, 10),
+    plot.background = element_rect(fill = "white", color = NA)
+  ) +
+  coord_sf(expand = FALSE, ylim = c(-60, 85), xlim = c(-180, 180))
+
+print(p)
+ggsave("Map_after.png", p, width = 14, height = 7, dpi = 1200, bg = "white")
+```
